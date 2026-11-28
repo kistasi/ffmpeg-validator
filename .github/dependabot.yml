@@ -11,11 +11,8 @@ updates:
       minor-and-patch:
         update-types: [minor, patch]
     ignore:
-      # Majors the Next.js lint toolchain can't take yet: eslint-config-next's
-      # bundled eslint-plugin-react crashes on ESLint 10, and typescript-eslint
-      # rejects TypeScript 7. Drop these once those catch up.
-      - dependency-name: eslint
-        update-types: [version-update:semver-major]
+      # typescript-eslint (pulled in by eslint-config-next) rejects TypeScript 7:
+      # its peer range is still <6.1.0. Drop this once it catches up.
       - dependency-name: typescript
         update-types: [version-update:semver-major]
 
