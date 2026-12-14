@@ -205,6 +205,76 @@ describe('validator', () => {
     expect(validator.cancelRun()).toBe(false)
   })
 
+  it('fails a run for a requested file that is gone from Radarr', async () => {
+    await library(movie(1, 'A'))
+
+    await validator.startRun({ mode: 'changed', trigger: 'manual', movieFileId: '99' })
+    const run = await finished()
+
+    expect(run).toMatchObject({ status: 'failed', error: 'Movie file 99 is no longer in Radarr.' })
+    expect(ffmpeg.scanFile).not.toHaveBeenCalled()
+  })
+
+  it('logs the tags it changes, reading them back from Radarr after the scan', async () => {
+    const scanned = movie(1, 'Scanned')
+    const cached = movie(2, 'Cached')
+    await library(scanned, cached)
+    await writeState({ '20': cachedFor(cached, 'corrupt') })
+    vi.mocked(ffmpeg.scanFile).mockResolvedValue({ errors: ['bad nal'], errorCount: 1, seconds: 5 })
+    // Someone retagged the movie in Radarr while it was being scanned.
+    vi.mocked(radarr.fetchTags).mockResolvedValue([7])
+
+    await validator.startRun({ mode: 'changed', trigger: 'cron' })
+    const run = await finished()
+
+    expect(radarr.fetchTags).toHaveBeenCalledWith(1)
+    expect(radarr.syncTags).toHaveBeenCalledWith(1, 'corrupt', TAG_IDS, [7])
+    expect(messages(run)).toContain('Tagged 1 previously scanned movie(s) from cached results')
+    expect(messages(run)).toContain('  tagged ffmpeg-corrupt')
+  })
+
+  it('keeps finished files and stops before the next one when cancelled between scans', async () => {
+    const a = movie(1, 'A')
+    await library(a, movie(2, 'B'))
+    vi.mocked(radarr.fetchTags).mockImplementation(async () => {
+      validator.cancelRun()
+      return []
+    })
+
+    await validator.startRun({ mode: 'changed', trigger: 'manual' })
+    const run = await finished()
+
+    expect(run).toMatchObject({ status: 'cancelled', scanned: 1, progress: null })
+    expect(ffmpeg.scanFile).toHaveBeenCalledTimes(1)
+    expect(Object.keys(await readState())).toEqual(['10'])
+    expect(messages(run).at(-1)).toBe('Cancelled; the file being scanned keeps its previous result.')
+  })
+
+  it('releases the slot when a run cannot be saved, so the next one can start', async () => {
+    await library(movie(1, 'A'))
+    await validator.listRuns()
+    await fs.mkdir(path.join(tmpDir, 'data'), { recursive: true })
+    await fs.writeFile(path.join(tmpDir, 'data', 'runs.json'), '{not json')
+
+    await expect(validator.startRun({ mode: 'changed', trigger: 'cron' })).rejects.toBeInstanceOf(SyntaxError)
+    expect(validator.cancelRun()).toBe(false)
+
+    await fs.rm(path.join(tmpDir, 'data', 'runs.json'))
+    await validator.startRun({ mode: 'changed', trigger: 'cron' })
+    expect(await finished()).toMatchObject({ id: 1, status: 'completed', scanned: 1 })
+  })
+
+  it('retries the startup cleanup after it fails instead of caching the failure', async () => {
+    await fs.mkdir(path.join(tmpDir, 'data'), { recursive: true })
+    await fs.writeFile(path.join(tmpDir, 'data', 'runs.json'), '{not json')
+
+    await expect(validator.listRuns()).rejects.toBeInstanceOf(SyntaxError)
+    await expect(validator.startRun({ mode: 'changed', trigger: 'cron' })).rejects.toBeInstanceOf(SyntaxError)
+
+    await fs.writeFile(path.join(tmpDir, 'data', 'runs.json'), '[]')
+    expect(await validator.listRuns()).toEqual({ active: null, runs: [] })
+  })
+
   it('marks a run left over from a previous process as interrupted', async () => {
     await fs.mkdir(path.join(tmpDir, 'data'), { recursive: true })
     const stale: Run = {
